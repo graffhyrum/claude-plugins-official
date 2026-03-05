@@ -117,6 +117,12 @@ HELP_EOF
       FILE_PATH="${1#--file=}"
       shift
       ;;
+    --*)
+      echo "Error: Unknown option: $1" >&2
+      echo "" >&2
+      echo "   Valid options: --file, --max-iterations, --completion-promise, --help" >&2
+      exit 1
+      ;;
     *)
       # Non-option argument - collect all as prompt parts
       PROMPT_PARTS+=("$1")
