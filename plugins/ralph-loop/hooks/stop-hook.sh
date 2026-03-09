@@ -28,11 +28,36 @@ COMPLETION_PROMISE=$(echo "$FRONTMATTER" | grep '^completion_promise:' | sed 's/
 # fires in every Claude Code session in that project. If another session
 # started the loop, this session must not block (or touch the state file).
 # Legacy state files without session_id fall through (preserves old behavior).
-STATE_SESSION=$(echo "$FRONTMATTER" | grep '^session_id:' | sed 's/session_id: *//' || true)
+STATE_SESSION=$(echo "$FRONTMATTER" | grep '^session_id:' | sed 's/session_id:[[:space:]]*//' | tr -d '\r' || true)
 HOOK_SESSION=$(echo "$HOOK_INPUT" | jq -r '.session_id // ""')
-if [[ -n "$STATE_SESSION" ]] && [[ "$STATE_SESSION" != "$HOOK_SESSION" ]]; then
-  exit 0
+if [[ -n "$STATE_SESSION" ]]; then
+  # Loop is claimed — only the owning session may continue it
+  if [[ "$STATE_SESSION" != "$HOOK_SESSION" ]]; then
+    exit 0
+  fi
+elif [[ -n "$HOOK_SESSION" ]] && grep -q '^session_id:[[:space:]]*$' "$RALPH_STATE_FILE" 2>/dev/null; then
+  # Race to claim: the rename (mv) is POSIX-atomic (no torn file), but the
+  # check-then-act across grep/sed/mv is not — two sessions can both pass
+  # the grep guard and race here. Last mv wins the stored session_id.
+  # We verify after mv and exit if we lost, so only one session proceeds.
+  # Known gap: cancel-ralph rm between sed>TEMP and mv recreates the file
+  # for one more iteration; this window is accepted given the probabilistic design.
+  # The sed pattern [[:space:]]*$ matches only empty values — it won't
+  # overwrite a claim already written by a racing session.
+  TEMP_FILE="${RALPH_STATE_FILE}.tmp.$$"
+  sed "s|^session_id:[[:space:]]*$|session_id: $HOOK_SESSION|" "$RALPH_STATE_FILE" > "$TEMP_FILE" \
+    && mv "$TEMP_FILE" "$RALPH_STATE_FILE" \
+    || { rm -f "$TEMP_FILE" 2>/dev/null
+         echo "⚠️  Ralph loop: Failed to claim state file (disk/mv error); allowing exit." >&2
+         exit 0; }
+  # Verify we won the mv race — exit if another session's claim landed instead
+  CLAIMED=$(grep '^session_id:' "$RALPH_STATE_FILE" 2>/dev/null \
+    | sed 's/session_id:[[:space:]]*//' | tr -d '\r' || true)
+  [[ "$CLAIMED" == "$HOOK_SESSION" ]] || exit 0
 fi
+# Guard: state file may have been deleted (cancel-ralph, max-iter cleanup) between
+# the [[ -f ]] check at line 15 and here.
+[[ -f "$RALPH_STATE_FILE" ]] || exit 0
 
 # Validate numeric fields before arithmetic operations
 if [[ ! "$ITERATION" =~ ^[0-9]+$ ]]; then
